@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint and test
+    runs-on: ubuntu-24.04
+    steps:
+      # A SHA-256 repository: fetched with plain git rather than actions/checkout, which
+      # initialises a SHA-1 repository to fetch into. By commit, so a later push cannot
+      # stand in for the one being checked.
+      - name: Fetch the commit
+        env:
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+          SHA: ${{ github.sha }}
+        run: |
+          git init --quiet --object-format=sha256 src
+          git -C src fetch --quiet --depth 1 "$REPO_URL" "$SHA"
+          git -C src checkout --quiet FETCH_HEAD
+
+      - name: Shellcheck
+        working-directory: src
+        run: shellcheck -x proton-qbit-port tests/*.sh
+
+      - name: Tests
+        working-directory: src
+        run: |
+          bash tests/port_of.sh
+          bash tests/apply.sh
