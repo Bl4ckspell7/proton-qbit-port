@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Keeps qBittorrent's listen port on the port Proton VPN forwards. The Proton app renews the
+# forward every minute and logs the gateway's answer; this follows that log and sets the
+# port through qBittorrent's WebUI API whenever the two differ.
+set -euo pipefail
+
+QBIT_URL=${QBIT_URL:-http://localhost:8080}
+QBIT_URL=${QBIT_URL%/}
+QBIT_CA=${QBIT_CA:-}
+QBIT_API_KEY_FILE=${QBIT_API_KEY_FILE:-$HOME/.config/proton-qbit-port/api-key}
+PROTON_LOG=${PROTON_LOG:-$HOME/.cache/Proton/VPN/logs/vpn-app.log}
+DRY_RUN=${DRY_RUN:-0}
+
+# An answer older than this at startup is a forward that has lapsed: the app renews every 60 s.
+FRESH_SECONDS=120
+# Answers stop when the VPN drops, port forwarding is turned off, or the log's wording changes.
+SILENCE_SECONDS=300
+
+last_note=
+
+# note logs a message once until a different one is noted, so a state held for hours (in
+# sync, qBittorrent down, a dry run) does not fill the journal every minute.
+note() {
+	[[ $1 == "$last_note" ]] && return 0
+	last_note=$1
+	printf '%s\n' "$1"
+}
+
+# port_of prints the port of a successful answer that still holds a mapping, and fails for
+# requests, failed answers and deleted mappings.
+port_of() {
+	local re='Receiving Response \{.*response_code: 0,.*external_port: ([0-9]+), lifetime_seconds: ([0-9]+)'
+	[[ $1 =~ $re ]] || return 1
+	local port=$((10#${BASH_REMATCH[1]})) lifetime=$((10#${BASH_REMATCH[2]}))
+	((port > 0 && port <= 65535 && lifetime > 0)) || return 1
+	printf '%s\n' "$port"
+}
+
+# age_of prints how many seconds ago a log line was written, from its leading timestamp.
+age_of() {
+	local at
+	at=$(date -d "${1%% |*}" +%s 2>/dev/null) || return 1
+	printf '%s\n' $(($(date +%s) - at))
+}
+
+# qbit passes the key to curl on stdin, so it never shows in a process list.
+qbit() {
+	local method=$1 path=$2 key
+	shift 2
+	key=$(<"$QBIT_API_KEY_FILE")
+	local ca=()
+	[[ -z $QBIT_CA ]] || ca=(--cacert "$QBIT_CA")
+	printf 'header = "Authorization: Bearer %s"\n' "$key" |
+		curl --config - --silent --fail --max-time 15 "${ca[@]}" -X "$method" "$@" "$QBIT_URL$path" 2>/dev/null
+}
+
+# apply checks qBittorrent on every answer, which also repairs a port changed by hand and
+# catches up after qBittorrent was down.
+apply() {
+	local want=$1 have
+	if ! have=$(qbit GET /api/v2/app/preferences | jq -er .listen_port); then
+		note "warning: cannot read qBittorrent's listen port at $QBIT_URL; retrying every minute"
+		return 0
+	fi
+	if [[ $have == "$want" ]]; then
+		note "in sync at $want"
+		return 0
+	fi
+	if [[ $DRY_RUN == 1 ]]; then
+		note "would set listen port $have → $want"
+		return 0
+	fi
+	if qbit POST /api/v2/app/setPreferences --data-urlencode "json={\"listen_port\":$want}" >/dev/null; then
+		last_note=
+		note "listen port $have → $want"
+	else
+		note "warning: could not set listen port $want; retrying with the next answer"
+	fi
+}
+
+main() {
+	local tool
+	for tool in curl jq tail date; do
+		if ! command -v "$tool" >/dev/null; then
+			echo "error: $tool is not installed" >&2
+			exit 1
+		fi
+	done
+	if [[ ! -r $QBIT_API_KEY_FILE ]]; then
+		echo "error: API key file $QBIT_API_KEY_FILE is not readable" >&2
+		exit 1
+	fi
+
+	# Only the newest answer counts at startup, and only while its mapping can still hold.
+	local line port latest='' latest_line='' age
+	while IFS= read -r line; do
+		port=$(port_of "$line") && latest=$port latest_line=$line
+	done < <(tail -n 2000 "$PROTON_LOG" 2>/dev/null || true)
+	if [[ -z $latest ]]; then
+		note "warning: no port-forwarding answer in $PROTON_LOG yet; is port forwarding on in the Proton app?"
+	elif age=$(age_of "$latest_line") && ((age <= FRESH_SECONDS)); then
+		apply "$latest"
+	else
+		note "the latest answer ($latest) has lapsed; waiting for a fresh one"
+	fi
+
+	# Silence is counted from the last answer, not the last line: other lines keep coming
+	# when only the answers' wording changed.
+	local heard=$SECONDS
+	while true; do
+		if IFS= read -r -t 60 line; then
+			if port=$(port_of "$line"); then
+				heard=$SECONDS
+				apply "$port"
+			fi
+		elif (($? <= 128)); then
+			echo "error: lost the log $PROTON_LOG" >&2
+			exit 1
+		fi
+		if ((SECONDS - heard >= SILENCE_SECONDS)); then
+			note "warning: no port-forwarding answer for ${SILENCE_SECONDS}s; VPN down, port forwarding off, or the app's log changed"
+		fi
+	done < <(tail -F -n 0 "$PROTON_LOG")
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+	main "$@"
+fi

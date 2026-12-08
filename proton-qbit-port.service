@@ -1,0 +1,11 @@
+[Unit]
+Description=Keep qBittorrent's listen port on the port Proton VPN forwards
+
+[Service]
+EnvironmentFile=%h/.config/proton-qbit-port/env
+ExecStart=%h/.local/bin/proton-qbit-port
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target
