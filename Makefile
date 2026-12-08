@@ -27,3 +27,4 @@ lint:
 test:
 	bash tests/port_of.sh
 	bash tests/apply.sh
+	bash tests/loop.sh

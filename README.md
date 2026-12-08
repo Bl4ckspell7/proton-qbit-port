@@ -24,6 +24,10 @@ itself: the app keeps the forward alive.
 
 - At start it applies the newest answer only if it is under two minutes old, so a lapsed
   forward from an earlier session is never set.
+- It notes at once when the app logs that it lost the forward. That is usually brief: the
+  app retries every minute and mostly gets the same port back, and the next answer logs
+  `in sync`. Only a loss that lasts two minutes is a warning, and only then is reconnecting
+  the VPN worth it, since a reconnect brings a new port.
 - It warns when no answer has arrived for five minutes: the VPN is down, port forwarding is
   off, or an app update changed the log's wording, which this depends on.
 - Each message is logged once per state, so hours in sync, or with qBittorrent down, do not
@@ -63,8 +67,8 @@ The key is passed to curl on stdin, never on a command line.
 
 ## Development
 
-`make lint` runs shellcheck, `make test` the parser and `apply` tests; `apply` runs against a
-stand-in curl.
+`make lint` runs shellcheck, `make test` the parser, `apply` and loop tests; the last two run
+against a stand-in curl.
 
 ## License
 
