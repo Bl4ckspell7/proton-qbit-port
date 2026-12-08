@@ -12,11 +12,16 @@ PROTON_LOG=${PROTON_LOG:-$HOME/.cache/Proton/VPN/logs/vpn-app.log}
 DRY_RUN=${DRY_RUN:-0}
 
 # An answer older than this at startup is a forward that has lapsed: the app renews every 60 s.
+# A lost forward not back within it is worth a warning; most come back on the next retry.
 FRESH_SECONDS=120
 # Answers stop when the VPN drops, port forwarding is turned off, or the log's wording changes.
 SILENCE_SECONDS=300
 
 last_note=
+heard=0     # when the last answer came, in $SECONDS
+lost=0      # whether the app lost the forward and has not answered since
+lost_at=0
+lost_reason=
 
 # note logs a message once until a different one is noted, so a state held for hours (in
 # sync, qBittorrent down, a dry run) does not fill the journal every minute.
@@ -34,6 +39,14 @@ port_of() {
 	local port=$((10#${BASH_REMATCH[1]})) lifetime=$((10#${BASH_REMATCH[2]}))
 	((port > 0 && port <= 65535 && lifetime > 0)) || return 1
 	printf '%s\n' "$port"
+}
+
+# failure_of prints why the app gave up renewing the forward, from its error line. It retries a
+# minute later, but until it gets an answer no port is forwarded.
+failure_of() {
+	local re='\| ERROR \| Port forwarding request failed([.:]+ *(.*))?$'
+	[[ $1 =~ $re ]] || return 1
+	printf '%s\n' "${BASH_REMATCH[2]:-no reason given}"
 }
 
 # age_of prints how many seconds ago a log line was written, from its leading timestamp.
@@ -91,12 +104,24 @@ main() {
 		exit 1
 	fi
 
-	# Only the newest answer counts at startup, and only while its mapping can still hold.
-	local line port latest='' latest_line='' age
+	# Only the newest answer counts at startup, and only while its mapping can still hold; a
+	# failure after it means the forward is lost already. The follower starts at the first line
+	# the scan did not see, so nothing written in between is missed.
+	local lines line port latest='' latest_line='' failed_line='' age
+	lines=$(wc -l <"$PROTON_LOG" 2>/dev/null || echo 0)
 	while IFS= read -r line; do
-		port=$(port_of "$line") && latest=$port latest_line=$line
-	done < <(tail -n 2000 "$PROTON_LOG" 2>/dev/null || true)
-	if [[ -z $latest ]]; then
+		if port=$(port_of "$line"); then
+			latest=$port latest_line=$line failed_line=''
+		elif failure_of "$line" >/dev/null; then
+			failed_line=$line
+		fi
+	done < <(head -n "$lines" "$PROTON_LOG" 2>/dev/null | tail -n 2000 || true)
+	heard=$SECONDS
+	if [[ -n $failed_line ]]; then
+		age=$(age_of "$failed_line") || age=0
+		on_line "$failed_line"
+		lost_at=$((SECONDS - age))
+	elif [[ -z $latest ]]; then
 		note "warning: no port-forwarding answer in $PROTON_LOG yet; is port forwarding on in the Proton app?"
 	elif age=$(age_of "$latest_line") && ((age <= FRESH_SECONDS)); then
 		apply "$latest"
@@ -104,23 +129,40 @@ main() {
 		note "the latest answer ($latest) has lapsed; waiting for a fresh one"
 	fi
 
-	# Silence is counted from the last answer, not the last line: other lines keep coming
-	# when only the answers' wording changed.
-	local heard=$SECONDS
 	while true; do
 		if IFS= read -r -t 60 line; then
-			if port=$(port_of "$line"); then
-				heard=$SECONDS
-				apply "$port"
-			fi
+			on_line "$line"
 		elif (($? <= 128)); then
 			echo "error: lost the log $PROTON_LOG" >&2
 			exit 1
 		fi
-		if ((SECONDS - heard >= SILENCE_SECONDS)); then
-			note "warning: no port-forwarding answer for ${SILENCE_SECONDS}s; VPN down, port forwarding off, or the app's log changed"
-		fi
-	done < <(tail -F -n 0 "$PROTON_LOG")
+		on_tick
+	done < <(tail -F -n "+$((lines + 1))" "$PROTON_LOG")
+}
+
+# on_line applies an answer, and notes a lost forward once: the app usually gets it back on
+# its next retry, so this alone is no call to act.
+on_line() {
+	local port reason
+	if port=$(port_of "$1"); then
+		heard=$SECONDS lost=0
+		apply "$port"
+	elif reason=$(failure_of "$1") && ((!lost)); then
+		lost=1 lost_at=$SECONDS lost_reason=$reason
+		note "port forward lost ($reason); the app retries every minute"
+	fi
+}
+
+# on_tick warns about what has lasted. Silence is counted from the last answer, not the last
+# line: other lines keep coming when only the answers' wording changed. A lost forward has its
+# own warning, so silence during one adds nothing.
+on_tick() {
+	if ((lost)); then
+		((SECONDS - lost_at < FRESH_SECONDS)) ||
+			note "warning: port forward still lost ($lost_reason); reconnect the VPN if it lasts"
+	elif ((SECONDS - heard >= SILENCE_SECONDS)); then
+		note "warning: no port-forwarding answer for ${SILENCE_SECONDS}s; VPN down, port forwarding off, or the app's log changed"
+	fi
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
